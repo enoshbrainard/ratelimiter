@@ -219,6 +219,35 @@ export async function GET(request, { params }) {
   return NextResponse.json({ error: 'Not found' }, { status: 404 });
 }
 
+function snapshotForUser(userId, algorithm, maxRequests, windowMs) {
+  const stateKey = makeStateKey(userId, algorithm, maxRequests, windowMs);
+  const now = Date.now();
+  if (algorithm === 'sliding') {
+    const entry = STATE.sliding.get(stateKey);
+    if (!entry) {
+      return { userId, remaining: maxRequests, currentCount: 0, resetTime: null, now };
+    }
+    const cutoff = now - windowMs;
+    while (entry.deque.length > 0 && entry.deque[0] <= cutoff) entry.deque.shift();
+    const currentCount = entry.deque.length;
+    const remaining = Math.max(0, maxRequests - currentCount);
+    const resetTime = entry.deque[0] ? entry.deque[0] + windowMs : null;
+    return { userId, remaining, currentCount, resetTime, now };
+  } else {
+    const entry = STATE.tokenBucket.get(stateKey);
+    if (!entry) {
+      return { userId, remaining: maxRequests, currentCount: 0, resetTime: null, now };
+    }
+    const refillRatePerMs = maxRequests / windowMs;
+    const elapsed = now - entry.lastRefill;
+    const projectedTokens = Math.min(maxRequests, entry.tokens + elapsed * refillRatePerMs);
+    const remaining = Math.floor(projectedTokens);
+    const tokensNeeded = maxRequests - projectedTokens;
+    const resetTime = tokensNeeded > 0 ? now + tokensNeeded / refillRatePerMs : now;
+    return { userId, remaining, currentCount: maxRequests - remaining, resetTime, now };
+  }
+}
+
 export async function POST(request, { params }) {
   const path = params?.path || [];
   const route = '/' + path.join('/');
@@ -301,6 +330,21 @@ export async function POST(request, { params }) {
       }
 
       return NextResponse.json(responsePayload);
+    } catch (e) {
+      return NextResponse.json({ error: e.message }, { status: 500 });
+    }
+  }
+
+  if (route === '/state/bulk') {
+    try {
+      const body = await request.json();
+      const users = Array.isArray(body.users) ? body.users : [];
+      const algorithm = (body.algorithm || 'sliding').toString();
+      const maxRequests = parseInt(body.maxRequests ?? 5, 10);
+      const windowSeconds = parseInt(body.windowSeconds ?? 10, 10);
+      const windowMs = windowSeconds * 1000;
+      const result = users.map((u) => snapshotForUser(u, algorithm, maxRequests, windowMs));
+      return NextResponse.json({ items: result, algorithm, config: { maxRequests, windowSeconds } });
     } catch (e) {
       return NextResponse.json({ error: e.message }, { status: 500 });
     }
